@@ -793,10 +793,6 @@ def test_overlapping_gpu_levels_with_ctr_generation_does_not_change_the_model(mo
 
 @pytest.mark.parametrize("engine", ["fast", "legacy"])
 def test_text_feature_model_keeps_user_feature_layout(tmp_path, monkeypatch, engine):
-    """The tokenized text features must not leak into the models feature list.
-
-@pytest.mark.parametrize("engine", ["fast", "legacy"])
-def test_text_feature_model_keeps_user_feature_layout(tmp_path, monkeypatch, engine):
     """The tokenized text features must not leak into the model's feature list.
 
     A Metal model with a text column used to list the auto-generated estimated text

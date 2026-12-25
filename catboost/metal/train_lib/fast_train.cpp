@@ -1,5 +1,7 @@
 #include "fast_train.h"
 
+#include "autorelease_pool.h"
+
 #include "initialization.h"
 #include "progress.h"
 #include "tree_ctr_tensors.h"
@@ -375,7 +377,7 @@ namespace {
             // Static row-space columns.
             struct TSource {
                 TColumn Column;
-                TVector<ui8> Values;
+                TColumnValues Values;
             };
             TVector<TSource> sources;
             for (ui32 i = 0; i < AllFloatFeatures.size(); ++i) {
@@ -394,7 +396,7 @@ namespace {
                     source.Column.Feature = i;
                     source.Column.Base = part * WideFloatPart;
                     source.Column.Bins = Min(WideFloatPart, borderCount - part * WideFloatPart) + 1;
-                    source.Values.yresize(AllRows);
+                    source.Values.Bins.yresize(AllRows);
                     sources.push_back(std::move(source));
                 }
                 ForEachProvider([&](const TQuantizedObjectsDataProvider& provider, ui64 offset) {
@@ -408,7 +410,7 @@ namespace {
                         ParallelRanges(Executor, ref.size(), 65536, [&](ui64 begin, ui64 end, ui32) {
                             for (ui64 row = begin; row < end; ++row) {
                                 const ui32 bin = Min<ui32>(ref[row], borderCount);
-                                source.Values[offset + row] = static_cast<ui8>(bin > base ? Min(bin - base, top) : 0);
+                                source.Values.Bins[offset + row] = static_cast<ui8>(bin > base ? Min(bin - base, top) : 0);
                             }
                         });
                     }
@@ -460,7 +462,7 @@ namespace {
                     source.Column.Kind = TColumn::OneHot;
                     source.Column.Feature = catIndex;
                     source.Column.Bins = card;
-                    source.Values.assign(values.begin(), values.end());
+                    source.Values.Bins.assign(values.begin(), values.end());
                     sources.push_back(std::move(source));
                 } else {
                     CatSlot[catIndex] = CtrCats.size();
@@ -471,7 +473,7 @@ namespace {
                 }
             }
             {
-                TVector<std::pair<TColumn, const TVector<ui8>*>> columns;
+                TVector<std::pair<TColumn, const TColumnValues*>> columns;
                 ui32 noiseOrder = 0;
                 for (auto& source : sources) {
                     // A wide float has several consecutive columns. Keep their
@@ -484,6 +486,7 @@ namespace {
                 PackColumns(columns, &StaticBlocks, 0);
                 StaticColumnCount = columns.size();
             }
+            TVector<TSource>().swap(sources);   // copied into the blocks
             for (auto& block : StaticBlocks) {
                 for (ui32 column = 0; column < block.Columns.size(); ++column) {
                     const auto& info = block.Columns[column];
@@ -588,7 +591,7 @@ namespace {
                 for (ui32 p = 0; p < Orders.size(); ++p) {
                     TVector<TEstimatedSource> estimated;
                     ComputeEstimatedFeatures(true, &Orders[p], &estimated);
-                    TVector<std::pair<TColumn, const TVector<ui8>*>> columns;
+                    TVector<std::pair<TColumn, const TColumnValues*>> columns;
                     for (auto& item : estimated) {
                         const auto& feature = EstimatedFeatures[item.Slot];
                         TColumn column;
@@ -904,6 +907,7 @@ namespace {
         // --- one boosting iteration --------------------------------------------------------
 
         void TrainTree(ui32 iteration, TVector<TModelSplit>* splits, TVector<double>* leafValues, TVector<double>* leafWeights) {
+            const NMetal::TAutoreleasePool pool; // so that buffers dropped from the idle list are freed now, not at the end
             const auto& tree = Options.ObliviousTreeOptions.Get();
             const double learningRate = Options.BoostingOptions->LearningRate.Get();
             const ui64 seed = Mix64(Options.RandomSeed.Get() * 0x2545F4914F6CDD1Dull + iteration);
@@ -1250,9 +1254,17 @@ namespace {
             TModelEstimatedFeature Feature;
             TVector<float> Borders;
         };
+        // The bins of one column, learn rows first, then every evaluation set. Tokens of
+        // a bag of words come in packs of up to 32, one bit each: a byte per token and
+        // row would take gigabytes for thousands of tokens.
+        struct TColumnValues {
+            TVector<ui8> Bins;
+            TAtomicSharedPtr<TVector<ui32>> Packed;
+            ui32 Bit = 0;
+        };
         struct TEstimatedSource {
             ui32 Slot = 0;
-            TVector<ui8> Values;   // bins of learn rows, then every evaluation set
+            TColumnValues Values;
         };
 
         // Values of the offline (online = false) or online estimators for every row.
@@ -1288,7 +1300,7 @@ namespace {
                     slots[local] = found->second;
                     result->emplace_back();
                     result->back().Slot = found->second;
-                    result->back().Values.assign(AllRows, 0);
+                    if (!packed) result->back().Values.Bins.assign(AllRows, 0);
                 }
                 auto rowsOf = [&](TMaybe<ui32> test) { return test ? Data.Test[*test]->GetObjectCount() : ui32(LearnRows); };
                 auto offsetOf = [&](TMaybe<ui32> test) { return test ? EvalOffsets[*test] : ui64(0); };
@@ -1305,20 +1317,32 @@ namespace {
                         if (borders.empty()) borders.push_back(0.5f);
                     }
                     const auto bins = BinarizeLine<ui8>(values, ENanMode::Forbidden, borders);
-                    std::copy(bins.begin(), bins.end(), (*result)[firstResult + local].Values.begin() + offsetOf(test));
+                    std::copy(bins.begin(), bins.end(), (*result)[firstResult + local].Values.Bins.begin() + offsetOf(test));
                 };
                 auto visitor = [&](TMaybe<ui32> test) {
                     if (packed) {
                         return TCalculatedFeatureVisitor(TCalculatedFeatureVisitor::TPackedFeatureWriter(
                             [&, test](TConstArrayRef<ui32> ids, TConstArrayRef<ui32> values) {
                                 CB_ENSURE(ids.size() <= 32 && values.size() == rowsOf(test), "Unexpected estimated-feature pack");
+                                if (ids.empty()) return;
+                                CB_ENSURE(ids[0] < meta.FeaturesCount, "Invalid packed estimated feature");
+                                // The learn set and every evaluation set arrive in the same packs.
+                                auto pack = (*result)[firstResult + ids[0]].Values.Packed;
+                                if (!pack) {
+                                    pack = MakeAtomicShared<TVector<ui32>>();
+                                    pack->assign(AllRows, 0);
+                                }
                                 for (ui32 bit = 0; bit < ids.size(); ++bit) {
                                     const ui32 local = ids[bit];
                                     CB_ENSURE(local < meta.FeaturesCount, "Invalid packed estimated feature");
                                     EstimatedFeatures[slots[local]].Borders = {0.5f};
-                                    ui8* bins = (*result)[firstResult + local].Values.data() + offsetOf(test);
-                                    for (ui32 row = 0; row < values.size(); ++row) bins[row] = (values[row] >> bit) & 1u;
+                                    auto& column = (*result)[firstResult + local].Values;
+                                    CB_ENSURE(!column.Packed || (column.Packed == pack && column.Bit == bit),
+                                        "Estimated-feature packs differ between the data sets");
+                                    column.Packed = pack;
+                                    column.Bit = bit;
                                 }
+                                std::copy(values.begin(), values.end(), pack->begin() + offsetOf(test));
                             }));
                     }
                     return TCalculatedFeatureVisitor(TCalculatedFeatureVisitor::TSingleFeatureWriter(
@@ -1339,13 +1363,13 @@ namespace {
                                 [](ui32, TConstArrayRef<float>) {}));
                             onlineEstimator->ComputeFeatures(discard, testVisitors, Executor);
                             for (ui32 local = 0; local < meta.FeaturesCount; ++local) {
-                                const auto& values = (*result)[firstResult + local].Values;
+                                const auto& values = (*result)[firstResult + local].Values.Bins;
                                 EstimatedEvalBins[slots[local]].assign(values.begin() + LearnRows, values.end());
                             }
                         } else {
                             for (ui32 local = 0; local < meta.FeaturesCount; ++local) {
                                 const auto& bins = EstimatedEvalBins.at(slots[local]);
-                                std::copy(bins.begin(), bins.end(), (*result)[firstResult + local].Values.begin() + LearnRows);
+                                std::copy(bins.begin(), bins.end(), (*result)[firstResult + local].Values.Bins.begin() + LearnRows);
                             }
                         }
                     }
@@ -1365,7 +1389,7 @@ namespace {
         // binary features), 4-bit and 8-bit blocks. A block is one data
         // buffer and one histogram buffer, so wide data is split into as many blocks
         // as the device's buffer limit requires.
-        void PackColumns(const TVector<std::pair<TColumn, const TVector<ui8>*>>& columns, TVector<TBlock>* out, ui32 orderBase) {
+        void PackColumns(const TVector<std::pair<TColumn, const TColumnValues*>>& columns, TVector<TBlock>* out, ui32 orderBase) {
             ui64 limit = Gpu->MaxBufferLength();
             if (const TString bytes = GetEnv("CATBOOST_METAL_FAST_MAX_BLOCK_BYTES")) limit = Min(limit, FromString<ui64>(bytes));
             const ui64 slots = ui64(HistSlots) + Gpu->ScratchSlots();
@@ -1376,7 +1400,7 @@ namespace {
                 const ui64 byData = Max<ui64>(1, limit / (AllRows * sizeof(ui32))) * perWord;
                 const ui64 maxColumns = Max<ui64>(perWord, Min(byData, Max<ui64>(1, limit / histPerColumn)));
                 TBlock block;
-                TVector<const TVector<ui8>*> values;
+                TVector<const TColumnValues*> values;
                 auto flush = [&]() {
                     if (block.Columns.empty()) return;
                     block.Bits = bits;
@@ -1384,7 +1408,13 @@ namespace {
                     ParallelRanges(Executor, AllRows, 16384, [&](ui64 begin, ui64 end, ui32) {
                         std::memset(block.Data + begin * block.Words, 0, (end - begin) * block.Words * sizeof(ui32));
                         for (ui32 column = 0; column < values.size(); ++column) {
-                            const ui8* source = values[column]->data();
+                            if (values[column]->Packed) {
+                                const ui32* source = values[column]->Packed->data();
+                                const ui32 bit = values[column]->Bit;
+                                for (ui64 row = begin; row < end; ++row) block.Write(row, column, (source[row] >> bit) & 1u);
+                                continue;
+                            }
+                            const ui8* source = values[column]->Bins.data();
                             for (ui64 row = begin; row < end; ++row) block.Write(row, column, source[row]);
                         }
                     });

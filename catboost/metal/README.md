@@ -250,9 +250,13 @@ general engine before training starts.
 
 The GPU builds histograms from row-major packed feature words (4 or 8 bits per
 feature) in shared buffers, reduces them, derives siblings by subtraction and
-scores every candidate. The host CPU computes derivatives with CatBoost's own
-calcers, ordered CTR statistics for tree-CTR combinations, bootstrap weights,
-stable partitions, leaf values and metrics. Models are exported through the
+scores every candidate. Jobs of 1,024 rows or more count 4-bit features two at
+a time, in one table of 256 cells per packed byte, and read each feature's sums
+off its rows or columns: half the atomic additions for the same integers.
+
+The host CPU computes derivatives with CatBoost's own calcers, ordered CTR
+statistics for tree-CTR combinations, bootstrap weights, stable partitions, leaf
+values and metrics. Models are exported through the
 same converter as CUDA training, so they apply, save and load like any other
 CatBoost model. Split noise (`random_strength`) follows CUDA: one draw per
 feature per level, with the Cosine score, from CUDA's own generator. There the
@@ -350,6 +354,7 @@ Environment variables:
 | `CATBOOST_METAL_FAST_PROFILE=1` | Print a per-phase profile, or the reason the fast engine was not used, to stderr. |
 | `CATBOOST_METAL_FAST_GPU_PROFILE=1` | Also split GPU time into full histograms, child histograms and scoring (slower). |
 | `CATBOOST_METAL_FAST_CONCURRENT=0` | Run the GPU work of the feature blocks one block after another instead of overlapping it (same model, slower). |
+| `CATBOOST_METAL_FAST_VERIFY_LEAVES=1` | Derive the leaves of every tree a second way and stop on a mismatch (testing, slower). |
 | `CATBOOST_METAL_FAST_MAX_SLOTS=N` | Cap histogram slots (testing the tiled deep levels). |
 | `CATBOOST_METAL_FAST_BLOCK_WORDS=N` | Packed words per tree-CTR block (default 4). |
 | `CATBOOST_METAL_FAST_MAX_BLOCK_BYTES=N` | Cap the bytes of one feature block buffer (testing blocks split across buffers). |

@@ -903,3 +903,21 @@ def test_text_feature_model_keeps_user_feature_layout(tmp_path, monkeypatch, eng
     loaded = CatBoostRegressor().load_model(path)
     assert loaded.feature_names_ == ["txt", "a", "b", "c"]
     np.testing.assert_array_equal(np.asarray(loaded.predict(frame)), expected)
+
+
+@pytest.mark.parametrize("rows", [1023, 1024, 1025, 8192, 8193, 20000])
+@pytest.mark.parametrize("features", [1, 7, 16, 17])
+def test_narrow_features_match_cpu_around_the_paired_counting_threshold(rows, features):
+    # Jobs of 1024 rows or more count 4-bit features in pairs, smaller ones one by one:
+    # both, odd feature counts, group edges and several tiles must give the CPU's splits.
+    rng = np.random.default_rng(rows + features)
+    x = rng.integers(0, 16, size=(rows, features)).astype(float)
+    y = sum(np.sin(x[:, f] * (f + 1)) / (f + 1) for f in range(features)) + rng.normal(0, .05, rows)
+    options = dict(iterations=6, depth=4, learning_rate=.3, bootstrap_type="No", random_strength=0,
+                   border_count=15, score_function="Cosine", boosting_type="Plain", boost_from_average=True,
+                   allow_writing_files=False, verbose=False, leaf_estimation_iterations=1)
+    metal = CatBoostRegressor(task_type="GPU", **options).fit(x, y)
+    assert _is_fast(metal)
+    cpu = CatBoostRegressor(task_type="CPU", **options).fit(x, y)
+    assert metal.get_evals_result()["learn"]["RMSE"] == pytest.approx(cpu.get_evals_result()["learn"]["RMSE"], rel=1e-3)
+    assert metal.predict(x) == pytest.approx(cpu.predict(x), abs=1e-2)

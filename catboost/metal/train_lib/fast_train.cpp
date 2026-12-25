@@ -2145,45 +2145,6 @@ namespace {
                 anyCounter |= state.Fast->Counters > 0;
             }
             TState* all = states.data();
-            if (anyCounter) {
-                for (ui64 position = 0; position < LearnRows; ++position) {
-                    const ui32 group = key[position] >> 1;
-                    for (ui32 t = 0; t < count; ++t) ++all[t].ExtraPtr[group * all[t].Card + all[t].Values[position]];
-                }
-                const ui32 sampleSize = static_cast<ui32>(Min<ui64>(LearnRows, 8192));
-                TVector<ui32> sample(sampleSize), bits;
-                for (ui32 t = 0; t < count; ++t) {
-                    auto& state = states[t];
-                    const auto& task = (*block->Tasks)[pending[t].Task];
-                    const ui64 cells = groupCount * state.Card;
-                    if (!state.Fast->Counters) {
-                        Fill(state.Extra.begin(), state.Extra.end(), 0);
-                        continue;
-                    }
-                    for (ui32 i = 0; i < sampleSize; ++i) {
-                        const ui64 position = ui64(i) * LearnRows / sampleSize;
-                        sample[i] = EncodeCount(state.ExtraPtr[(key[position] >> 1) * state.Card + state.Values[position]]);
-                    }
-                    Sort(sample);
-                    const ui32 maxCount = *MaxElement(state.Extra.begin(), state.Extra.end());
-                    bits.assign(cells, 0);
-                    ui32 column = pending[t].FirstColumn;
-                    for (const auto& spec : *task.Specs) {
-                        if (IsCounter(spec.Type)) {
-                            const auto thresholds = SetCounterBorders(sample, maxCount, LearnRows, &block->Columns[column]);
-                            const ui32 shift = (column - pending[t].FirstColumn) * 4;
-                            for (ui64 cell = 0; cell < cells; ++cell) {
-                                const ui32 code = EncodeCount(state.ExtraPtr[cell]);
-                                ui32 bin = 0;
-                                for (ui32 threshold : thresholds) bin += code > threshold;
-                                bits[cell] |= bin << shift;
-                            }
-                        }
-                        ++column;
-                    }
-                    std::memcpy(state.ExtraPtr, bits.data(), cells * sizeof(ui32));
-                }
-            }
             const ui32 limit = TFastSpecs::SmallTotals;
             ui32* __restrict destination = block->Data + word;
             // Local copies keep the per-task state in registers across the stores.
@@ -2225,6 +2186,41 @@ namespace {
                 case 3: sweep(3); break;
                 case 4: sweep(4); break;
                 default: sweep(count); break;
+            }
+            // Counter columns: bins of the cell counts, added to every row in the second sweep.
+            if (anyCounter) {
+                const ui32 sampleSize = static_cast<ui32>(Min<ui64>(LearnRows, 8192));
+                TVector<ui32> sample(sampleSize), bits;
+                for (ui32 t = 0; t < count; ++t) {
+                    auto& state = states[t];
+                    const auto& task = (*block->Tasks)[pending[t].Task];
+                    const ui64 cells = groupCount * state.Card;
+                    if (!state.Fast->Counters) continue;
+                    // The first sweep ended with the number of learn rows of every cell.
+                    for (ui64 cell = 0; cell < cells; ++cell) state.ExtraPtr[cell] = state.StatsPtr[2 * cell];
+                    for (ui32 i = 0; i < sampleSize; ++i) {
+                        const ui64 position = ui64(i) * LearnRows / sampleSize;
+                        sample[i] = EncodeCount(state.ExtraPtr[(key[position] >> 1) * state.Card + state.Values[position]]);
+                    }
+                    Sort(sample);
+                    const ui32 maxCount = *MaxElement(state.Extra.begin(), state.Extra.end());
+                    bits.assign(cells, 0);
+                    ui32 column = pending[t].FirstColumn;
+                    for (const auto& spec : *task.Specs) {
+                        if (IsCounter(spec.Type)) {
+                            const auto thresholds = SetCounterBorders(sample, maxCount, LearnRows, &block->Columns[column]);
+                            const ui32 shift = (column - pending[t].FirstColumn) * 4;
+                            for (ui64 cell = 0; cell < cells; ++cell) {
+                                const ui32 code = EncodeCount(state.ExtraPtr[cell]);
+                                ui32 bin = 0;
+                                for (ui32 threshold : thresholds) bin += code > threshold;
+                                bits[cell] |= bin << shift;
+                            }
+                        }
+                        ++column;
+                    }
+                    std::memcpy(state.ExtraPtr, bits.data(), cells * sizeof(ui32));
+                }
             }
             const ui16* lutOf[MaxTasks];
             bool allLuts = true;

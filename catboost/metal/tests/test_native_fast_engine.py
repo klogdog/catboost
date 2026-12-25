@@ -823,3 +823,26 @@ def test_text_feature_model_keeps_user_feature_layout(tmp_path, monkeypatch, eng
     loaded = CatBoostRegressor().load_model(path)
     assert loaded.feature_names_ == ["txt", "a", "b", "c"]
     np.testing.assert_array_equal(np.asarray(loaded.predict(frame)), expected)
+
+
+def test_overlapping_gpu_blocks_do_not_change_the_model(monkeypatch, params):
+    """Feature blocks may overlap on the GPU; barriers keep the stages in order.
+
+    Small block buffers split the data into many blocks, so a missing barrier has
+    many chances to show.
+    """
+    frame, y, cats = _categorical()
+    train = Pool(frame[:TRAIN], y[:TRAIN], cat_features=cats)
+    test = Pool(frame[TRAIN:], y[TRAIN:], cat_features=cats)
+    monkeypatch.setenv("CATBOOST_METAL_FAST_GREEDY_GPU_WORK", "0")
+    monkeypatch.setenv("CATBOOST_METAL_FAST_BLOCK_WORDS", "1")
+    monkeypatch.setenv("CATBOOST_METAL_FAST_MAX_BLOCK_BYTES", "100000")
+    results = []
+    for concurrent in ("0", "1", "1", "0"):
+        monkeypatch.setenv("CATBOOST_METAL_FAST_CONCURRENT", concurrent)
+        model = CatBoostRegressor(task_type="GPU", boosting_type="Plain", iterations=30, random_seed=5,
+                                  verbose=False, allow_writing_files=False, **params).fit(train)
+        assert _is_fast(model)
+        results.append(np.asarray(model.predict(test)))
+    for other in results[1:]:
+        np.testing.assert_array_equal(results[0], other)

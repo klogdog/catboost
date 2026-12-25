@@ -336,6 +336,7 @@ Environment variables:
 | `CATBOOST_METAL_ENGINE=legacy` | Always use the general engine. |
 | `CATBOOST_METAL_FAST_PROFILE=1` | Print a per-phase profile, or the reason the fast engine was not used, to stderr. |
 | `CATBOOST_METAL_FAST_GPU_PROFILE=1` | Also split GPU time into full histograms, child histograms and scoring (slower). |
+| `CATBOOST_METAL_FAST_CONCURRENT=0` | Run the GPU work of the feature blocks one block after another instead of overlapping it (same model, slower). |
 | `CATBOOST_METAL_FAST_MAX_SLOTS=N` | Cap histogram slots (testing the tiled deep levels). |
 | `CATBOOST_METAL_FAST_BLOCK_WORDS=N` | Packed words per tree-CTR block (default 4). |
 | `CATBOOST_METAL_FAST_MAX_BLOCK_BYTES=N` | Cap the bytes of one feature block buffer (testing blocks split across buffers). |

@@ -4,6 +4,7 @@
 #include "metal_fast.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
@@ -460,7 +461,7 @@ public:
             id<MTLComputeCommandEncoder> encoder = nil;
             auto begin = [&]() {
                 command = [Queue commandBuffer];
-                encoder = [command computeCommandEncoder];
+                encoder = NewEncoder(command);
             };
             auto finish = [&](int phase) {
                 [encoder endEncoding];
@@ -479,70 +480,81 @@ public:
                 PhaseTime[phase] += seconds;
             };
             begin();
-            for (int small = 0; small < 2; ++small) {
-                const auto& list = small ? params.SmallBlocks : params.FullBlocks;
-                const uint32_t jobs = small ? params.SmallJobs : params.FullJobs;
-                const uint32_t reduces = small ? params.SmallReduces : params.FullReduces;
-                for (uint32_t index : list) {
-                    const TBlock& block = Blocks.at(index);
-                    THistParams h = {Rows, block.Words, block.Desc.Features, block.Cells,
-                                     uint32_t(block.Desc.Remapped), params.Leaves / 2, 0, 0,
-                                     params.GradientScale, params.WeightScale, wmin, 4.0e-7f};
-                    if (jobs) {
-                        [encoder setComputePipelineState:block.Desc.Bits == 1 ? Hist1 : block.Desc.Bits == 4 ? Hist4 : Hist8];
-                        [encoder setBuffer:Buffers.at(block.Data) offset:0 atIndex:0];
-                        [encoder setBuffer:Buffers.at(GwId) offset:0 atIndex:1];
-                        [encoder setBuffer:Buffers.at(RowIndexId) offset:0 atIndex:2];
-                        [encoder setBuffer:Buffers.at(RemapId) offset:0 atIndex:3];
-                        [encoder setBuffer:Buffers.at(JobsId[small]) offset:0 atIndex:4];
-                        [encoder setBuffer:Buffers.at(block.Offsets) offset:0 atIndex:5];
-                        [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:6];
-                        [encoder setBytes:&h length:sizeof(h) atIndex:7];
-                        const uint32_t groups = (block.Words + block.WordsPerGroup - 1) / block.WordsPerGroup;
-                        [encoder dispatchThreadgroups:MTLSizeMake(jobs, groups, 1)
-                                threadsPerThreadgroup:MTLSizeMake(ThreadsPerGroup, 1, 1)]; ++Dispatches;
-                    }
-                    if (reduces) {
-                        [encoder setComputePipelineState:ReduceKernel];
-                        [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
-                        [encoder setBuffer:Buffers.at(ReducesId[small]) offset:0 atIndex:1];
-                        [encoder setBytes:&h length:sizeof(h) atIndex:2];
-                        Dispatch2D(encoder, ReduceKernel, block.Cells, reduces);
-                    }
-                    if (small) {
-                        [encoder setComputePipelineState:SiblingKernel];
-                        [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
-                        [encoder setBuffer:Buffers.at(SmallIsRightId) offset:0 atIndex:1];
-                        [encoder setBytes:&h length:sizeof(h) atIndex:2];
-                        Dispatch2D(encoder, SiblingKernel, block.Cells, params.Leaves / 2);
+            // Blocks never share a written buffer, so each stage runs over all blocks
+            // at once and only the stages wait for one another. The phase profile
+            // keeps full and child histograms in separate command buffers.
+            const auto forBlocks = [&](int firstKind, int lastKind, auto&& body) {
+                bool any = false;
+                for (int small = firstKind; small <= lastKind; ++small) {
+                    for (uint32_t index : small ? params.SmallBlocks : params.FullBlocks) {
+                        any |= body(small, index, Blocks.at(index));
                     }
                 }
-                if (ProfilePhases) {
+                if (any) Barrier(encoder);
+            };
+            const auto histParams = [&](const TBlock& block) {
+                return THistParams{Rows, block.Words, block.Desc.Features, block.Cells,
+                                   uint32_t(block.Desc.Remapped), params.Leaves / 2, 0, 0,
+                                   params.GradientScale, params.WeightScale, wmin, 4.0e-7f};
+            };
+            const auto histograms = [&](int firstKind, int lastKind) {
+                forBlocks(firstKind, lastKind, [&](int small, uint32_t, const TBlock& block) {
+                    const uint32_t jobs = small ? params.SmallJobs : params.FullJobs;
+                    if (jobs) EncodeHistogram(encoder, block, histParams(block), JobsId[small], jobs);
+                    return jobs > 0;
+                });
+                forBlocks(firstKind, lastKind, [&](int small, uint32_t, const TBlock& block) {
+                    const uint32_t reduces = small ? params.SmallReduces : params.FullReduces;
+                    if (reduces) EncodeReduce(encoder, block, histParams(block), ReducesId[small], reduces);
+                    return reduces > 0;
+                });
+                forBlocks(firstKind, lastKind, [&](int small, uint32_t, const TBlock& block) {
+                    if (!small) return false;
+                    const THistParams h = histParams(block);
+                    [encoder setComputePipelineState:SiblingKernel];
+                    [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
+                    [encoder setBuffer:Buffers.at(SmallIsRightId) offset:0 atIndex:1];
+                    [encoder setBytes:&h length:sizeof(h) atIndex:2];
+                    Dispatch2D(encoder, SiblingKernel, block.Cells, params.Leaves / 2);
+                    return true;
+                });
+            };
+            if (ProfilePhases) {
+                for (int small = 0; small < 2; ++small) {
+                    histograms(small, small);
                     finish(small);
                     begin();
                 }
+            } else {
+                histograms(0, 1);
             }
-            for (int small = 0; small < 2; ++small) {
-                for (uint32_t index : small ? params.SmallBlocks : params.FullBlocks) {
-                    const TBlock& block = Blocks.at(index);
-                    const uint32_t chunks = std::min(params.Leaves, ScoreChunks);
-                    TScoreParams s = {params.Leaves, (params.Leaves + chunks - 1) / chunks, chunks, block.Desc.Features,
-                                      block.Cells, params.Cosine, params.Seed, index,
-                                      params.L2, params.NoiseStDev, wmin, params.Accumulate ? 1.0f : 0.0f};
-                    [encoder setComputePipelineState:ScorePartialKernel];
-                    [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
-                    [encoder setBuffer:Buffers.at(block.Offsets) offset:0 atIndex:1];
-                    [encoder setBuffer:Buffers.at(block.OneHot) offset:0 atIndex:2];
-                    [encoder setBuffer:Buffers.at(block.Partial) offset:0 atIndex:3];
-                    [encoder setBytes:&s length:sizeof(s) atIndex:4];
-                    Dispatch2D(encoder, ScorePartialKernel, block.Desc.Features, chunks);
-                    if (!params.Finalize) continue;
+            const uint32_t chunks = std::min(params.Leaves, ScoreChunks);
+            const auto scoreParams = [&](uint32_t index, const TBlock& block) {
+                return TScoreParams{params.Leaves, (params.Leaves + chunks - 1) / chunks, chunks, block.Desc.Features,
+                                    block.Cells, params.Cosine, params.Seed, index,
+                                    params.L2, params.NoiseStDev, wmin, params.Accumulate ? 1.0f : 0.0f};
+            };
+            forBlocks(0, 1, [&](int, uint32_t index, const TBlock& block) {
+                const TScoreParams s = scoreParams(index, block);
+                [encoder setComputePipelineState:ScorePartialKernel];
+                [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
+                [encoder setBuffer:Buffers.at(block.Offsets) offset:0 atIndex:1];
+                [encoder setBuffer:Buffers.at(block.OneHot) offset:0 atIndex:2];
+                [encoder setBuffer:Buffers.at(block.Partial) offset:0 atIndex:3];
+                [encoder setBytes:&s length:sizeof(s) atIndex:4];
+                Dispatch2D(encoder, ScorePartialKernel, block.Desc.Features, chunks);
+                return true;
+            });
+            if (params.Finalize) {
+                forBlocks(0, 1, [&](int, uint32_t index, const TBlock& block) {
+                    const TScoreParams s = scoreParams(index, block);
                     [encoder setComputePipelineState:ScoreFinalKernel];
                     [encoder setBuffer:Buffers.at(block.Partial) offset:0 atIndex:0];
                     [encoder setBuffer:Buffers.at(block.Scores) offset:0 atIndex:1];
                     [encoder setBytes:&s length:sizeof(s) atIndex:2];
                     Dispatch2D(encoder, ScoreFinalKernel, block.Cells, 1);
-                }
+                    return true;
+                });
             }
             finish(2);
         }
@@ -557,30 +569,21 @@ public:
         if (!jobs || blocks.empty()) return;
         @autoreleasepool {
             id<MTLCommandBuffer> command = [Queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            id<MTLComputeCommandEncoder> encoder = NewEncoder(command);
+            const auto histParams = [&](const TBlock& block) {
+                return THistParams{Rows, block.Words, block.Desc.Features, block.Cells,
+                                   uint32_t(block.Desc.Remapped), 0, 0, 0,
+                                   gradientScale, weightScale, 0.5f * weightScale, 4.0e-7f};
+            };
             for (uint32_t index : blocks) {
                 const TBlock& block = Blocks.at(index);
-                THistParams h = {Rows, block.Words, block.Desc.Features, block.Cells,
-                                 uint32_t(block.Desc.Remapped), 0, 0, 0,
-                                 gradientScale, weightScale, 0.5f * weightScale, 4.0e-7f};
-                [encoder setComputePipelineState:block.Desc.Bits == 1 ? Hist1 : block.Desc.Bits == 4 ? Hist4 : Hist8];
-                [encoder setBuffer:Buffers.at(block.Data) offset:0 atIndex:0];
-                [encoder setBuffer:Buffers.at(GwId) offset:0 atIndex:1];
-                [encoder setBuffer:Buffers.at(RowIndexId) offset:0 atIndex:2];
-                [encoder setBuffer:Buffers.at(RemapId) offset:0 atIndex:3];
-                [encoder setBuffer:Buffers.at(JobsId[0]) offset:0 atIndex:4];
-                [encoder setBuffer:Buffers.at(block.Offsets) offset:0 atIndex:5];
-                [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:6];
-                [encoder setBytes:&h length:sizeof(h) atIndex:7];
-                const uint32_t groups = (block.Words + block.WordsPerGroup - 1) / block.WordsPerGroup;
-                [encoder dispatchThreadgroups:MTLSizeMake(jobs, groups, 1)
-                        threadsPerThreadgroup:MTLSizeMake(ThreadsPerGroup, 1, 1)]; ++Dispatches;
-                if (reduces) {
-                    [encoder setComputePipelineState:ReduceKernel];
-                    [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
-                    [encoder setBuffer:Buffers.at(ReducesId[0]) offset:0 atIndex:1];
-                    [encoder setBytes:&h length:sizeof(h) atIndex:2];
-                    Dispatch2D(encoder, ReduceKernel, block.Cells, reduces);
+                EncodeHistogram(encoder, block, histParams(block), JobsId[0], jobs);
+            }
+            if (reduces) {
+                Barrier(encoder);
+                for (uint32_t index : blocks) {
+                    const TBlock& block = Blocks.at(index);
+                    EncodeReduce(encoder, block, histParams(block), ReducesId[0], reduces);
                 }
             }
             [encoder endEncoding];
@@ -640,13 +643,54 @@ private:
         return state;
     }
 
+    // Dispatches of one encoder may overlap; Barrier() separates dependent stages.
+    // Hazard tracking still orders whole encoders that share a buffer.
+    id<MTLComputeCommandEncoder> NewEncoder(id<MTLCommandBuffer> command) const {
+        return [command computeCommandEncoderWithDispatchType:Concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+    }
+
+    void Barrier(id<MTLComputeCommandEncoder> encoder) const {
+        if (Concurrent) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
+    void EncodeHistogram(id<MTLComputeCommandEncoder> encoder, const TBlock& block, const THistParams& h,
+                         uint32_t jobsId, uint32_t jobs) {
+        [encoder setComputePipelineState:block.Desc.Bits == 1 ? Hist1 : block.Desc.Bits == 4 ? Hist4 : Hist8];
+        [encoder setBuffer:Buffers.at(block.Data) offset:0 atIndex:0];
+        [encoder setBuffer:Buffers.at(GwId) offset:0 atIndex:1];
+        [encoder setBuffer:Buffers.at(RowIndexId) offset:0 atIndex:2];
+        [encoder setBuffer:Buffers.at(RemapId) offset:0 atIndex:3];
+        [encoder setBuffer:Buffers.at(jobsId) offset:0 atIndex:4];
+        [encoder setBuffer:Buffers.at(block.Offsets) offset:0 atIndex:5];
+        [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:6];
+        [encoder setBytes:&h length:sizeof(h) atIndex:7];
+        const uint32_t groups = (block.Words + block.WordsPerGroup - 1) / block.WordsPerGroup;
+        [encoder dispatchThreadgroups:MTLSizeMake(jobs, groups, 1)
+                threadsPerThreadgroup:MTLSizeMake(ThreadsPerGroup, 1, 1)]; ++Dispatches;
+    }
+
+    void EncodeReduce(id<MTLComputeCommandEncoder> encoder, const TBlock& block, const THistParams& h,
+                      uint32_t reducesId, uint32_t reduces) {
+        [encoder setComputePipelineState:ReduceKernel];
+        [encoder setBuffer:Buffers.at(block.Hist) offset:0 atIndex:0];
+        [encoder setBuffer:Buffers.at(reducesId) offset:0 atIndex:1];
+        [encoder setBytes:&h length:sizeof(h) atIndex:2];
+        Dispatch2D(encoder, ReduceKernel, block.Cells, reduces);
+    }
+
     void Dispatch2D(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state, uint64_t width, uint64_t height) {
         const NSUInteger w = state.threadExecutionWidth;
         const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(height, state.maxTotalThreadsPerThreadgroup / w));
         [encoder dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(w, h, 1)]; ++Dispatches;
     }
 
+    static bool ReadConcurrent() {
+        const char* text = std::getenv("CATBOOST_METAL_FAST_CONCURRENT");
+        return !(text && text[0] == '0');
+    }
+
     uint32_t Rows, MaxLeaves;
+    const bool Concurrent = ReadConcurrent();
     id<MTLDevice> Device;
     id<MTLCommandQueue> Queue;
     id<MTLComputePipelineState> Hist8, Hist4, Hist1, ReduceKernel, SiblingKernel, ScorePartialKernel, ScoreFinalKernel;

@@ -346,6 +346,11 @@ when object weights average one. With
 categorical features the permutations and CTR quantization differ, so quality
 is statistically equivalent rather than identical.
 
+The engine's integer arithmetic, indexing and buffer use are covered by
+machine-checked proofs (`proofs/prove_fast_engine.py`);
+[docs/fast_engine_proofs.md](docs/fast_engine_proofs.md) lists what is proved
+and what is not.
+
 Environment variables:
 
 | Variable | Effect |

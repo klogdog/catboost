@@ -255,7 +255,17 @@ calcers, ordered CTR statistics for tree-CTR combinations, bootstrap weights,
 stable partitions, leaf values and metrics. Models are exported through the
 same converter as CUDA training, so they apply, save and load like any other
 CatBoost model. Split noise (`random_strength`) follows CUDA: one draw per
-feature per level, with the Cosine score.
+feature per level, with the Cosine score, from CUDA's own generator. There the
+draws of features scored together (features that do not depend on the
+permutation, those that do, and the CTRs extending one combination, each split
+by bin width) are strongly correlated, so a given `random_strength` disturbs
+the choice between them much less than independent draws would.
+
+With more than one permutation, symmetric trees follow CUDA's scheme: the last
+permutation never chooses a split, and supplies the leaf values of the model
+and the reported metrics. Every permutation keeps its own approximations.
+`l2_leaf_reg` is used as given, like on CUDA; the CPU trainer multiplies it by
+the average object weight.
 
 Covered: RMSE, Logloss, CrossEntropy, MAE, Quantile, MAPE, LogCosh, Huber,
 Expectile, Lq, Poisson, Tweedie and other one-dimensional per-object losses;
@@ -314,8 +324,10 @@ range of the CTR values (exact range for simple CTRs, sampled range for
 combinations) rather than over 0..1; `model_size_reg` weights CTR scores by
 the size of the table they would add, with CUDA's doc-parallel rules when
 there are no combinations and its feature-parallel rules otherwise; and
-`counter_calc_method="Full"` counts evaluation rows during training. One known
-difference: FeatureFreq counts rows and ignores object weights.
+`counter_calc_method="Full"` counts evaluation rows during training.
+FeatureFreq counts rows and ignores object weights, as on CUDA. One known
+difference: CTR values of categories with many rows are rounded to 12 bits
+while a tree is grown, which can move a few rows next to a border.
 
 Not covered, and therefore trained by the general engine: Ordered boosting,
 Depthwise and Region trees, multiclass and multi-target objectives, ranking
@@ -325,7 +337,8 @@ penalties, initial models, snapshots, and CTR combinations with
 `data_partition="DocParallel"`.
 
 With deterministic options (`bootstrap_type="No"`, `random_strength=0`, equal
-`border_count`) numeric training reproduces CPU and CUDA metric curves. With
+`border_count`) numeric training reproduces CUDA metric curves, and CPU ones
+when object weights average one. With
 categorical features the permutations and CTR quantization differ, so quality
 is statistically equivalent rather than identical.
 

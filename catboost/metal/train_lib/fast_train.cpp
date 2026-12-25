@@ -159,6 +159,7 @@ namespace {
         ui64 Serial = 0;           // identity that survives the block's memory being reused
         bool HasParent = false;
         bool Launched = false;     // the coming level's GPU work is already submitted
+        ui64 NoiseGroup = 0;       // combination CTRs: hash of the base they extend
         TVector<TColumn> Columns;
         const TVector<TCtrTask>* Tasks = nullptr;
 
@@ -342,11 +343,7 @@ namespace {
             CB_ENSURE(targets && targets->size() == 1, "Metal fast training requires one target column");
             Targets = (*targets)[0];
             Weights = GetWeights(*learn.TargetData);
-            SumWeights = 0;
-            if (Weights.empty()) {
-                SumWeights = LearnRows;
-            } else {
-                for (float weight : Weights) SumWeights += weight;
+            if (!Weights.empty()) {
                 // Weights are accumulated as integers of 17 bits. When a few rows
                 // outweigh the bulk of the sample by more than that, the bulk would
                 // be left with a fraction of a quantum per row: such data trains on
@@ -661,6 +658,223 @@ namespace {
             };
             add(*Data.Learn, 0);
             for (ui32 test = 0; test < Data.Test.size(); ++test) add(*Data.Test[test], EvalOffsets[test]);
+            if (HeldOutPermutation()) {
+                ApproxOf.assign(PermutationCount(), Approx);
+                LeavesIn.resize(PermutationCount());
+            }
+        }
+
+        // The normal draw of CUDA's score calcers (cuda_util/kernel/random_gen.cuh).
+        // Seeds of neighbouring features differ in the low half only, and that half
+        // spans about a quarter of the uniform range, so the draws of features scored
+        // together are strongly correlated (standard deviation 0.57 around a shared
+        // shift of 0.82). random_strength is tuned against this behaviour: independent
+        // draws disturb the choice between features far more at the same setting.
+        static double CudaNormal(ui64 seed) {
+            ui32 v = seed >> 32, u = seed & 0xFFFFFFFF;
+            auto advance = [&]() {
+                v = 36969 * (v & 0xFFFF) + (v >> 16);
+                u = 18000 * (u & 0xFFFF) + (u >> 16);
+            };
+            auto uniform = [&]() {
+                advance();
+                return static_cast<ui32>((v << 16) + u) * 2.328306435996595e-10;
+            };
+            for (ui32 i = 0; i < 4; ++i) advance();
+            const double a = Max(uniform(), 1e-12), b = uniform();
+            return std::sqrt(-2.0 * std::log(a)) * std::cos(6.283185307179586 * b);
+        }
+
+        // Features CUDA scores in one call share a seed: those that do not depend on
+        // the permutation, those that do, and the CTRs extending each combination;
+        // each split further into two-valued, up to 16-valued and wider features.
+        ui64 NoiseGroupOf(const TBlock& block, const TColumn& column) const {
+            const ui64 width = column.Base > 0 ? 2 : column.Bins <= 2 ? 0 : column.Bins <= 16 ? 1 : 2;
+            ui64 group = 0;
+            if (block.NoiseGroup) {
+                group = block.NoiseGroup;
+            } else if (PermutationCount() > 1) {
+                group = column.Kind == TColumn::Ctr ? !IsCounter(column.Spec.Type)
+                    : column.Kind == TColumn::Estimated && !IsStaticBlock(block);
+            }
+            return group * 3 + width;
+        }
+
+        bool IsStaticBlock(const TBlock& block) const {
+            return !StaticBlocks.empty() && &block >= StaticBlocks.data() && &block < StaticBlocks.data() + StaticBlocks.size();
+        }
+
+        // Trees grown leaf by leaf still use one set of approximations.
+        bool HeldOutPermutation() const {
+            return !Greedy && PermutationCount() > 1;
+        }
+
+        // Dense-enough group of every learn row under a whole combination. Serial:
+        // the combinations of a tree are processed in parallel.
+        ui64 CombinationGroups(const TFeatureCombination& combination, TVector<ui32>* result) const {
+            auto& groups = *result;
+            groups.assign(LearnRows, 0);
+            ui64 count = 1;
+            auto densify = [&]() {
+                TCtrTable table;
+                table.Init(count, LearnRows, 1);
+                ui32 next = 0;
+                for (ui64 row = 0; row < LearnRows; ++row) {
+                    ui32& slot = table.Stats[table.Find(groups[row])];
+                    if (!slot) slot = ++next;
+                    groups[row] = slot - 1;
+                }
+                count = next;
+            };
+            const ui64 limit = Max<ui64>(65536, 2 * LearnRows);
+            const TBlock* block = nullptr;
+            ui32 column = 0, border = 0;
+            for (const auto& split : combination.BinFeatures) {
+                FloatSplitIndex(split, &block, &column, &border);
+                for (ui64 row = 0; row < LearnRows; ++row) groups[row] = groups[row] * 2 + (block->Read(row, column) > border);
+                count *= 2;
+            }
+            for (const auto& split : combination.OneHotFeatures) {
+                const ui32 bin = OneHotBin(split, &block, &column);
+                for (ui64 row = 0; row < LearnRows; ++row) groups[row] = groups[row] * 2 + (block->Read(row, column) == bin);
+                count *= 2;
+            }
+            for (int catIndex : combination.CatFeatures) {
+                const auto& cat = CtrCats[CatSlot.at(catIndex)];
+                if (count * cat.Card >= (ui64(1) << 31)) densify();
+                if (count * cat.Card >= (ui64(1) << 31)) {
+                    THashMap<ui64, ui32> ids;
+                    for (ui64 row = 0; row < LearnRows; ++row) {
+                        const ui64 key = ui64(groups[row]) * cat.Card + cat.Get(row);
+                        groups[row] = ids.emplace(key, static_cast<ui32>(ids.size())).first->second;
+                    }
+                    count = ids.size();
+                    continue;
+                }
+                for (ui64 row = 0; row < LearnRows; ++row) groups[row] = groups[row] * cat.Card + cat.Get(row);
+                count *= cat.Card;
+            }
+            if (count > limit) densify();
+            return count;
+        }
+
+        // Remembers a split whose outcome depends on the permutation. Copies what is
+        // needed: the pack that offered the split may be released before the tree ends.
+        void RememberOrderedSplit(const TSelectedSplit& split, ui32 depth) {
+            const auto& column = split.Block->Columns[split.Column];
+            TOrderedSplit ordered;
+            ordered.Depth = depth;
+            ordered.Column = split.Column;
+            ordered.Bin = split.Bin;
+            if (column.Kind == TColumn::Ctr && !IsCounter(column.Spec.Type)) {
+                ordered.Combination = (*split.Block->Tasks)[column.Task].Combination;
+                ordered.Spec = column.Spec;
+                ordered.Border = column.Borders[split.Bin];
+                OrderedSplits.push_back(std::move(ordered));
+            } else if (column.Kind == TColumn::Estimated && !EstimatedBlocks.empty()) {
+                const auto& blocks = EstimatedBlocks[CurrentPermutation];
+                for (ui32 b = 0; b < blocks.size(); ++b) {
+                    if (&blocks[b] != split.Block) continue;
+                    ordered.Estimated = true;
+                    ordered.Block = b;
+                    OrderedSplits.push_back(ordered);
+                }
+            }
+        }
+
+        // Leaves of the learn rows under every permutation but the tree's own. Only
+        // splits on ordered statistics (target CTRs, online estimated features)
+        // depend on the permutation; all other bits, and evaluation rows, are shared.
+        void LeavesOfOtherPermutations(ui32 own) {
+            TVector<std::pair<const TFeatureCombination*, TVector<const TOrderedSplit*>>> combinations;
+            ui32 mask = 0;
+            for (const auto& split : OrderedSplits) {
+                mask |= ui32(1) << split.Depth;
+                if (split.Estimated) continue;
+                auto found = FindIf(combinations, [&](const auto& item) { return *item.first == split.Combination; });
+                if (found == combinations.end()) {
+                    combinations.push_back({&split.Combination, {}});
+                    found = combinations.end() - 1;
+                }
+                found->second.push_back(&split);
+            }
+            // Self-check for tests: also derive the tree's own leaves this way, and
+            // compare them with the ones its splits produced.
+            static const bool verify = GetEnv("CATBOOST_METAL_FAST_VERIFY_LEAVES") == "1";
+            const ui32 skip = verify ? Max<ui32>() : own;
+            // Rows of large categories: the tree's own columns round their ratios to 12
+            // bits (TFastSpecs::Code), the values used here are exact.
+            TVector<std::atomic<ui8>> rounded(verify ? LearnRows : 0);
+            const ui32 permutations = PermutationCount(), count = combinations.size();
+            TVector<TVector<ui32>> groups(count);
+            TVector<ui64> groupCount(count);
+            DynamicFor(Executor, count, [&](int i) { groupCount[i] = CombinationGroups(*combinations[i].first, &groups[i]); });
+            // One byte plane per permutation and level, merged below.
+            OrderedBits.resize(ui64(permutations) * Depth);
+            DynamicFor(Executor, ui64(count) * permutations, [&](int item) {
+                const ui32 i = item / permutations, p = item % permutations;
+                if (p == skip) return;
+                const ui32 stride = 1 + TargetBorders;
+                TVector<ui32> table(groupCount[i] * stride, 0);
+                const auto& splits = combinations[i].second;
+                for (const auto* split : splits) OrderedBits[p * Depth + split->Depth].yresize(LearnRows);
+                const ui32* group = groups[i].data();
+                for (ui32 row : Orders[p]) {
+                    ui32* cell = table.data() + ui64(group[row]) * stride;
+                    const ui32 total = cell[0];
+                    if (verify && p == own && total >= TFastSpecs::SmallTotals) rounded[row] = 1;
+                    for (const auto* split : splits) {
+                        const auto& spec = split->Spec;
+                        ui32 good;
+                        if (spec.Type == ECtrType::Buckets) {
+                            good = (spec.TargetBorderIdx ? cell[spec.TargetBorderIdx] : total) -
+                                (spec.TargetBorderIdx < TargetBorders ? cell[1 + spec.TargetBorderIdx] : 0);
+                        } else {
+                            good = cell[1 + spec.TargetBorderIdx];
+                        }
+                        const float value = (float(good) + spec.PriorNum) / (float(total) + spec.PriorDenom);
+                        OrderedBits[p * Depth + split->Depth][row] = value > split->Border;
+                    }
+                    ++cell[0];
+                    for (ui32 border = 0; border < TargetClass[row]; ++border) ++cell[1 + border];
+                }
+            });
+            for (ui32 p = 0; p < permutations; ++p) {
+                if (p == skip) continue;
+                auto& leaves = LeavesIn[p];
+                leaves.yresize(AllRows);
+                ParallelRanges(Executor, AllRows, 32768, [&](ui64 begin, ui64 end, ui32) {
+                    std::memcpy(leaves.data() + begin, LeafOf.data() + begin, (end - begin) * sizeof(ui32));
+                    const ui64 learnEnd = Min<ui64>(end, LearnRows);
+                    if (!mask || begin >= learnEnd) return;
+                    for (ui64 row = begin; row < learnEnd; ++row) leaves[row] &= ~mask;
+                    for (const auto& item : combinations) {
+                        for (const auto* split : item.second) {
+                            const ui8* bits = OrderedBits[p * Depth + split->Depth].data();
+                            for (ui64 row = begin; row < learnEnd; ++row) leaves[row] |= ui32(bits[row]) << split->Depth;
+                        }
+                    }
+                    for (const auto& split : OrderedSplits) {
+                        if (!split.Estimated) continue;
+                        const auto& block = EstimatedBlocks[p][split.Block];
+                        for (ui64 row = begin; row < learnEnd; ++row) {
+                            leaves[row] |= ui32(block.Read(row, split.Column) > split.Bin) << split.Depth;
+                        }
+                    }
+                });
+            }
+            if (verify) {
+                ui64 different = 0, differentRounded = 0;
+                for (ui64 row = 0; row < LearnRows; ++row) {
+                    if (LeavesIn[own][row] != LeafOf[row]) ++(rounded[row] ? differentRounded : different);
+                }
+                CB_ENSURE(!different && differentRounded * 50 <= LearnRows, "Metal fast leaves differ between two derivations on "
+                    << different << " exact and " << differentRounded << " rounded rows");
+                VerifiedRounded = Max(VerifiedRounded, differentRounded);
+                VerifiedSplits += OrderedSplits.size();
+                CATBOOST_NOTICE_LOG << "Metal fast leaves verified, ordered splits so far: " << VerifiedSplits
+                    << ", most rounded rows that differ: " << VerifiedRounded << Endl;
+            }
         }
 
         // Check before starting progress, while falling back is still possible.
@@ -694,14 +908,24 @@ namespace {
             const double learningRate = Options.BoostingOptions->LearningRate.Get();
             const ui64 seed = Mix64(Options.RandomSeed.Get() * 0x2545F4914F6CDD1Dull + iteration);
             THPTimer timer;
-            const ui32 permutation = PermutationCount() > 1 ? Mix64(seed ^ 0xA5A5) % PermutationCount() : 0;
+            // Like CUDA: the last permutation never chooses a split. It supplies the leaf
+            // values of the model, so that CTR splits are not judged and fitted on the
+            // same ordered statistics. Every permutation keeps its own approximations.
+            const bool heldOut = HeldOutPermutation();
+            const ui32 last = PermutationCount() - 1;
+            const ui32 choices = heldOut ? Max<ui32>(1, last - 1) : PermutationCount();
+            const ui32 permutation = Mix64(seed ^ 0xA5A5) % choices;
+            if (heldOut) {
+                Approx.swap(ApproxOf[last]);
+                Approx.swap(ApproxOf[permutation]);
+            }
             const auto& order = Orders[permutation];
             if (PositionBuffers[permutation]) Gpu->SetRemap(PositionBuffers[permutation]);
             CurrentPosition = PositionOfRow[permutation];
             CurrentPermutation = permutation;
 
             ComputeDerivatives({});
-            const double l2 = tree.L2Reg.Get() * (SumWeights / LearnRows);
+            const double l2 = tree.L2Reg.Get();   // like CUDA, not scaled by the average weight as on CPU
             PrepareGradients(seed, order);
             Times[0] += timer.PassedReset();
 
@@ -732,6 +956,7 @@ namespace {
             for (TBlock* block : active) block->HasParent = false;
             TVector<TSelectedSplit> selected;
             splits->clear();
+            OrderedSplits.clear();
             const double modelLength = double(iteration) * learningRate;
             const double modelLeft = std::exp(std::log(double(LearnRows)) - modelLength);
             const float noise = static_cast<float>(tree.RandomStrength.Get() * DerivativeStDev * modelLeft / (1.0 + modelLeft));
@@ -826,10 +1051,8 @@ namespace {
                         double shift = 0.0;
                         if (noise > 0.0f && params.Cosine) {
                             const ui64 noiseOrder = info.NoiseOrder ? info.NoiseOrder : ordinal - ExtraFloatSlices;
-                            const ui64 hash = Mix64(Mix64(seed + depth * 7919) ^ (noiseOrder * 0x9E3779B97F4A7C15ull));
-                            const double u1 = (double(hash >> 40) + 1.0) / 16777217.0;
-                            const double u2 = double((hash >> 8) & 0xFFFFFF) / 16777216.0;
-                            shift = noise * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+                            const ui64 group = Mix64(Mix64(seed + depth * 7919) ^ Mix64(NoiseGroupOf(*block, info)));
+                            shift = noise * CudaNormal(group + noiseOrder);
                         }
                         const float weight = ctrWeights.empty() ? 1.0f : ctrWeights[blockIndex][column];
                         for (ui32 bin = 0; bin < candidates; ++bin) {
@@ -849,6 +1072,7 @@ namespace {
                 }
                 if (!best.Block || !std::isfinite(bestScore)) break;
                 selected.push_back(best);
+                if (heldOut) RememberOrderedSplit(best, depth);
                 {
                     const auto& info = best.Block->Columns[best.Column];
                     if (info.Kind == TColumn::Ctr) {
@@ -896,12 +1120,30 @@ namespace {
             }
 
             if (!Greedy) leafCount = ui32(1) << depth;
-            EstimateLeaves(leafCount, leafValues, leafWeights);
-            for (double& value : *leafValues) value *= learningRate;
-            ParallelRanges(Executor, AllRows, 65536, [&](ui64 begin, ui64 end, ui32) {
-                const double* values = leafValues->data();
-                for (ui64 row = begin; row < end; ++row) Approx[row] += values[LeafOf[row]];
-            });
+            auto addTree = [&](TVector<double>* values, TVector<double>* weights) {
+                EstimateLeaves(leafCount, values, weights);
+                for (double& value : *values) value *= learningRate;
+                ParallelRanges(Executor, AllRows, 65536, [&](ui64 begin, ui64 end, ui32) {
+                    const double* added = values->data();
+                    for (ui64 row = begin; row < end; ++row) Approx[row] += added[LeafOf[row]];
+                });
+            };
+            if (heldOut) {
+                LeavesOfOtherPermutations(permutation);
+                Approx.swap(ApproxOf[permutation]);
+                TVector<double> values, weights;
+                for (ui32 p = 0; p <= last; ++p) {
+                    Approx.swap(ApproxOf[p]);
+                    if (p != permutation) LeafOf.swap(LeavesIn[p]);
+                    ComputeDerivatives({});
+                    addTree(p == last ? leafValues : &values, p == last ? leafWeights : &weights);
+                    if (p != permutation) LeafOf.swap(LeavesIn[p]);
+                    Approx.swap(ApproxOf[p]);
+                }
+                Approx.swap(ApproxOf[last]);   // metrics and evaluation sets follow the model
+            } else {
+                addTree(leafValues, leafWeights);
+            }
 
             // Release this tree's transient blocks; buffers return to the pool.
             for (auto& [base, pack] : TreePacks) ReleasePack(pack.Get());
@@ -2349,12 +2591,15 @@ namespace {
                         }
                     }
                     // Newton split scores weigh rows by the (already sample-weighted) curvature.
-                    const float weight = (NewtonScore ? static_cast<float>(Max(-Der2[row], 0.0))
-                        : (Weights.empty() ? 1.0f : Weights[row])) * sample;
+                    const float rowWeight = NewtonScore ? static_cast<float>(Max(-Der2[row], 0.0))
+                        : (Weights.empty() ? 1.0f : Weights[row]);
+                    const float weight = rowWeight * sample;
                     const float gradient = static_cast<float>(Der1[row]) * sample;
                     SampleWeight[row] = weight;
                     Gradient[row] = gradient;
-                    localSquares += Der1[row] * Der1[row];
+                    // Der1 already holds the row weight. CUDA's noise level is the root of
+                    // the mean of weight * (gradient per unit of weight)^2.
+                    if (rowWeight > 0) localSquares += Der1[row] * Der1[row] / rowWeight;
                     localMaxGradient = Max(localMaxGradient, double(std::fabs(gradient)));
                     localMaxWeight = Max(localMaxWeight, double(weight));
                     localWeightSum += weight;
@@ -2737,6 +2982,8 @@ namespace {
                 };
                 GeneratePack(std::move(tasks), groups, groupCount, CurrentPermutation, target, true, AheadReady ? &ready : nullptr);
                 for (auto& block : target->Blocks) active->push_back(&block);
+                const ui64 noiseGroup = Mix64(pack.Base.GetHash()) | 2;   // 0 and 1 are taken, see NoiseGroupOf
+                for (auto& block : holder->Blocks) block.NoiseGroup = noiseGroup;
                 TreePacks[pack.Base] = std::move(holder);
             }
         }
@@ -3118,7 +3365,7 @@ namespace {
             const auto& tree = Options.ObliviousTreeOptions.Get();
             const bool newton = tree.LeavesEstimationMethod.Get() == ELeavesEstimation::Newton;
             const ui32 iterations = Max<ui32>(1, tree.LeavesEstimationIterations.Get());
-            const double l2 = tree.L2Reg.Get() * (SumWeights / LearnRows);
+            const double l2 = tree.L2Reg.Get();   // like CUDA, not scaled by the average weight as on CPU
             const ui32 blocks = (LearnRows + 32767) / 32768;
             values->assign(leaves, 0.0);
             weights->assign(leaves, 0.0);
@@ -3270,7 +3517,6 @@ namespace {
         TVector<TCatFeature> AllCatFeatures;
         TPerfectHashedToHashedCatValuesMap PerfectToHashed;
         TConstArrayRef<float> Targets, Weights;
-        double SumWeights = 0;
 
         TVector<TBlock> StaticBlocks;
         TVector<TVector<TBlock>> EstimatedBlocks;   // online estimated features per permutation
@@ -3306,6 +3552,19 @@ namespace {
         ui32 PureBits = 0;
         TVector<ui8> SplitBit;
         TVector<double> Approx, Der1, Der2;
+        // With a held-out permutation: approximations and leaves of each permutation.
+        TVector<TVector<double>> ApproxOf;
+        TVector<TVector<ui32>> LeavesIn;
+        TVector<TVector<ui8>> OrderedBits;
+        struct TOrderedSplit {
+            ui32 Depth = 0, Block = 0, Column = 0, Bin = 0;
+            bool Estimated = false;
+            TFeatureCombination Combination;
+            TCtrSpec Spec;
+            float Border = 0;
+        };
+        TVector<TOrderedSplit> OrderedSplits;
+        ui64 VerifiedSplits = 0, VerifiedRounded = 0;
         TVector<float> SampleWeight, Gradient;
         TVector<ui32> SegBegin, SegEnd;
         double DerivativeStDev = 0;
